@@ -24,6 +24,9 @@ pub const sanitizeProfileName = path_mod.sanitizeProfileName;
 pub const canonicalizeSourcePath = path_mod.canonicalizeSourcePath;
 pub const cgroupFsPathFromUnified = path_mod.cgroupFsPathFromUnified;
 
+/// Stands in for a profile where a compositor names the program in front.
+pub const foreground_idx: u8 = std.math.maxInt(u8);
+
 pub const Availability = enum {
     available,
     no_cgroup_v2,
@@ -62,6 +65,8 @@ pub const PidRecord = struct {
     child_path: []const u8,
 };
 
+const ChangedGroup = struct { path: []const u8, before: []const u8 };
+
 pub const Manager = struct {
     allocator: std.mem.Allocator,
     availability: Availability,
@@ -69,6 +74,9 @@ pub const Manager = struct {
     pid_records: std.AutoHashMap(u32, PidRecord),
     parent_records: std.StringHashMap(ParentRecord),
     profile_cgroups: std.StringHashMap(ProfileCgroupRecord),
+    root: []const u8 = cgroup_root,
+    /// Groups of others, with the `dmem.low` they get back once no game needs them changed.
+    changed: std.ArrayList(ChangedGroup) = .empty,
     last_error: ?Availability = null,
 
     pub fn init(allocator: std.mem.Allocator) Manager {
@@ -125,6 +133,7 @@ pub const Manager = struct {
         self.pid_records.deinit();
         self.parent_records.deinit();
         self.profile_cgroups.deinit();
+        self.changed.deinit(self.allocator);
     }
 
     pub fn trackPid(self: *Manager, profile_idx: u8, profile_name: []const u8, pid: u32, state: ProtectState) void {
@@ -149,10 +158,11 @@ pub const Manager = struct {
     }
 
     pub fn releasePid(self: *Manager, profile_idx: u8, pid: u32) void {
-        const removed = self.pid_records.fetchRemove(pid) orelse return;
-        defer self.freePidRecord(removed.value);
+        const current = self.pid_records.get(pid) orelse return;
+        if (current.profile_idx != profile_idx) return;
 
-        if (removed.value.profile_idx != profile_idx) return;
+        const removed = self.pid_records.fetchRemove(pid).?;
+        defer self.freePidRecord(removed.value);
 
         if (self.parent_records.getPtr(removed.value.source_path)) |parent| {
             if (parent.ref_count > 0) parent.ref_count -= 1;
@@ -165,6 +175,30 @@ pub const Manager = struct {
                 self.writeLow(record, .inactive);
             }
         }
+    }
+
+    /// The program protected for being in front rather than by its profile.
+    pub fn protectedForeground(self: *const Manager) ?u32 {
+        var it = self.pid_records.valueIterator();
+        while (it.next()) |record| {
+            if (record.profile_idx == foreground_idx) return record.pid;
+        }
+        return null;
+    }
+
+    /// Removes the groups of `profile_idx` whose programs have all ended.
+    pub fn removeEmptied(self: *Manager, profile_idx: u8) void {
+        var emptied: std.ArrayList([]const u8) = .empty;
+        defer emptied.deinit(self.allocator);
+
+        var it = self.profile_cgroups.valueIterator();
+        while (it.next()) |record| {
+            if (record.profile_idx != profile_idx or record.ref_count != 0) continue;
+            // Refused while a program is left inside.
+            std.Io.Dir.deleteDirAbsolute(ioGlobal(), record.child_path) catch |err| if (err != error.FileNotFound) continue;
+            emptied.append(self.allocator, record.child_path) catch {};
+        }
+        for (emptied.items) |key| self.removeProfileRecord(key);
     }
 
     pub fn activateProfile(self: *Manager, profile_idx: u8) void {
@@ -202,9 +236,11 @@ pub const Manager = struct {
     }
 
     pub fn reset(self: *Manager) void {
+        var active_it = self.profile_cgroups.valueIterator();
+        while (active_it.next()) |record| self.writeLow(record, .inactive);
+
         var pcg_it = self.profile_cgroups.iterator();
         while (pcg_it.next()) |entry| {
-            self.writeLow(entry.value_ptr, .inactive);
             self.allocator.free(entry.key_ptr.*);
             self.allocator.free(entry.value_ptr.source_path);
             self.allocator.free(entry.value_ptr.profile_name);
@@ -441,12 +477,75 @@ pub const Manager = struct {
         writeLowPath(self.allocator, record.child_path, self.regions, state) catch |err| {
             const mapped = mapTrackError(err);
             record.last_error = mapped;
+            record.protected = false;
             self.noteError(mapped);
+            self.shieldProtected();
             return;
         };
         record.protected = state == .active;
         record.zeroed = state == .inactive;
         record.last_error = null;
+        self.shieldProtected();
+    }
+
+    /// The kernel works protection out from the root down, so the game needs it on every group above it. A
+    /// group also hands what it has on to everything inside, so any protected group beside that path would
+    /// keep its programs' memory from the game: those give theirs up while the game is protected.
+    fn shieldProtected(self: *Manager) void {
+        while (self.changed.pop()) |group| {
+            writeFile(self.allocator, group.path, "dmem.low", group.before) catch {};
+            self.allocator.free(group.path);
+            self.allocator.free(group.before);
+        }
+
+        var it = self.profile_cgroups.valueIterator();
+        while (it.next()) |record| {
+            if (!record.protected) continue;
+            var path: []const u8 = record.source_path;
+            while (path_mod.contains(self.root, path) and path.len > self.root.len) {
+                self.changeLow(path, .active) catch |err| self.noteError(mapTrackError(err));
+                const parent = std.fs.path.dirname(path).?;
+                self.lowerUnprotected(parent) catch |err| self.noteError(mapTrackError(err));
+                path = parent;
+            }
+        }
+    }
+
+    fn lowerUnprotected(self: *Manager, parent: []const u8) !void {
+        var dir = try std.Io.Dir.openDirAbsolute(ioGlobal(), parent, .{ .iterate = true });
+        defer dir.close(ioGlobal());
+        var it = dir.iterate();
+        while (try it.next(ioGlobal())) |entry| {
+            if (entry.kind != .directory) continue;
+            const path = try std.fs.path.join(self.allocator, &.{ parent, entry.name });
+            defer self.allocator.free(path);
+            // Groups come and go while this runs.
+            if (!self.protects(path)) self.changeLow(path, .inactive) catch {};
+        }
+    }
+
+    fn changeLow(self: *Manager, path: []const u8, state: ProtectState) !void {
+        const low_path = try std.fmt.allocPrint(self.allocator, "{s}/dmem.low", .{path});
+        defer self.allocator.free(low_path);
+        const before = try readFileAlloc(self.allocator, low_path);
+        errdefer self.allocator.free(before);
+        const wanted = try formatLowPayload(self.allocator, self.regions, state);
+        defer self.allocator.free(wanted);
+        if (std.mem.eql(u8, before, wanted)) return self.allocator.free(before);
+
+        const kept = try self.allocator.dupe(u8, path);
+        errdefer self.allocator.free(kept);
+        try self.changed.append(self.allocator, .{ .path = kept, .before = before });
+        errdefer _ = self.changed.pop();
+        try writeFile(self.allocator, path, "dmem.low", wanted);
+    }
+
+    fn protects(self: *Manager, path: []const u8) bool {
+        var it = self.profile_cgroups.valueIterator();
+        while (it.next()) |record| {
+            if (record.protected and path_mod.contains(path, record.source_path)) return true;
+        }
+        return false;
     }
 
     fn noteError(self: *Manager, availability: Availability) void {
@@ -677,4 +776,59 @@ test "readFileAlloc reads absolute paths" {
     const bytes = try readFileAlloc(std.testing.allocator, path);
     defer std.testing.allocator.free(bytes);
     try std.testing.expectEqualStrings("cpu dmem\n", bytes);
+}
+
+test "a protected game has every group above it and none beside it" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var real_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const rel = try std.fmt.allocPrintSentinel(allocator, ".zig-cache/tmp/{s}", .{&tmp.sub_path}, 0);
+    defer allocator.free(rel);
+    const root = std.mem.sliceTo(std.c.realpath(rel, &real_buf) orelse return error.RealPathFailed, 0);
+
+    // As dmemcg-booster leaves a session, with the game in the session's own scope and a browser beside it.
+    const Case = struct { path: []const u8, before: []const u8, active: []const u8 };
+    const cases = [_]Case{
+        .{ .path = "/user.slice", .before = "vram 0\n", .active = "vram 8\n" },
+        .{ .path = "/user.slice/session-c1.scope", .before = "vram 8\n", .active = "vram 8\n" },
+        .{ .path = "/user.slice/session-c1.scope/falcond-dmem-p01-Game", .before = "vram 0\n", .active = "vram 8\n" },
+        .{ .path = "/user.slice/session-c1.scope/falcond-dmem-other", .before = "vram 0\n", .active = "vram 0\n" },
+        .{ .path = "/user.slice/user@1000.service", .before = "vram 8\n", .active = "vram 0\n" },
+        .{ .path = "/user.slice/user@1000.service/browser.scope", .before = "vram 4\n", .active = "vram 4\n" },
+        .{ .path = "/system.slice", .before = "vram 8\n", .active = "vram 0\n" },
+    };
+    for (cases) |case| {
+        const path = try std.mem.concat(allocator, u8, &.{ root, case.path });
+        defer allocator.free(path);
+        try makeDir(path);
+        const low = try std.mem.concat(allocator, u8, &.{ path, "/dmem.low" });
+        defer allocator.free(low);
+        (try std.Io.Dir.createFileAbsolute(ioGlobal(), low, .{})).close(ioGlobal());
+        try writeFile(allocator, path, "dmem.low", case.before);
+    }
+
+    var manager = Manager.init(allocator);
+    defer manager.deinit();
+    freeRegions(allocator, manager.regions);
+    manager.regions = try parseCapacity(allocator, "vram 8\n");
+    manager.availability = .available;
+    manager.root = root;
+    const source = try std.mem.concat(allocator, u8, &.{ root, cases[1].path });
+    defer allocator.free(source);
+    const child = try std.mem.concat(allocator, u8, &.{ root, cases[2].path });
+    defer allocator.free(child);
+    _ = try manager.ensureProfileRecord(source, child, 1, "Game");
+
+    for ([_]ProtectState{ .active, .active, .inactive }) |state| {
+        if (state == .active) manager.activateProfile(1) else manager.deactivateProfile(1);
+        for (cases) |case| {
+            const low = try std.mem.concat(allocator, u8, &.{ root, case.path, "/dmem.low" });
+            defer allocator.free(low);
+            const got = try readFileAlloc(allocator, low);
+            defer allocator.free(got);
+            try std.testing.expectEqualStrings(if (state == .active) case.active else case.before, got);
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), manager.changed.items.len);
 }

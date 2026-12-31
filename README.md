@@ -99,6 +99,10 @@ disable_split_lock = true
 
 `dmem_protect` requires cgroup v2, a kernel with `CONFIG_CGROUP_DMEM`, a compatible GPU driver, and a hierarchy where the dmem controller can be enabled for the game cgroup. Current systems may require `dmemcg-booster` or equivalent hierarchy preparation. The feature is optional and profiles still activate when dmem is unavailable.
 
+### Fullscreen programs without a profile
+
+A compositor can tell falcond which fullscreen program is in front, and falcond then protects its GPU/device memory for as long as it stays there. Zoolander does this. To do the same from another compositor, send a datagram to the Unix socket `/run/falcond/foreground` whenever that changes: the program's pid as a native 32-bit integer, or 0 when nothing fullscreen is in front. falcond only accepts programs of the user who sends it.
+
 ## Service Management
 
 To restart the daemon:
@@ -129,6 +133,7 @@ DMEM:
   Regions:
     drm/0000:03:00.0/vram0 8514437120
   Active Protection: cs2
+  Program In Front: None
   Protected Cgroups:
     /sys/fs/cgroup/.../falcond-dmem-p00-cs2
   Holding Cgroups:
@@ -223,6 +228,7 @@ All file paths are configurable at build time via `-D` flags. These are comptime
 | `-Dsystem-conf-path` | `/usr/share/falcond/system.conf` | Path to the system process list |
 | `-Dstatus-file` | `/var/lib/falcond/status` | Path to the persistent status file (parent directory is created automatically) |
 | `-Dtmp-status-file` | `/tmp/falcond_status` | Path to the tmpfs status file (3rd-party contract; atomic rename) |
+| `-Dforeground-socket` | `/run/falcond/foreground` | Socket a compositor names the fullscreen program in front on |
 
 Example building with custom paths:
 ```

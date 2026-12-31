@@ -11,7 +11,9 @@ const vcache = @import("vcache.zig");
 const splitlock = @import("splitlock.zig");
 const build_options = @import("build_options");
 const log = std.log.scoped(.status);
-inline fn io_global() std.Io { return otter_utils.io.get(); }
+inline fn io_global() std.Io {
+    return otter_utils.io.get();
+}
 
 // ── Paths (configurable via build options, zero runtime cost) ────────────────
 
@@ -267,6 +269,13 @@ fn writeDmemStatus(w: *std.Io.Writer, dmem: ?*const dmemcg.Manager, table: *cons
         } else {
             try w.writeAll("None\n");
         }
+    } else {
+        try w.writeAll("None\n");
+    }
+
+    try w.writeAll("  Program In Front: ");
+    if (manager.protectedForeground()) |pid| {
+        try w.print("{d}\n", .{pid});
     } else {
         try w.writeAll("None\n");
     }

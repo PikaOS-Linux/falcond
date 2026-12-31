@@ -20,6 +20,7 @@ const daemon_actions = @import("daemon_actions.zig");
 const daemon_dmem = @import("daemon_dmem.zig");
 const daemon_time = @import("daemon_time.zig");
 const dmemcg = @import("dmemcg.zig");
+const foreground = @import("foreground.zig");
 
 const log = std.log.scoped(.daemon);
 const posix = std.posix;
@@ -40,6 +41,8 @@ power_profiles: ?PowerProfiles = null,
 scx_loader: ?ScxLoader = null,
 inhibitor: Inhibitor,
 dmem: ?dmemcg.Manager = null,
+/// The fullscreen program a compositor says is in front.
+foreground_pid: ?u32 = null,
 restore_sched: ?[]const u8 = null,
 restore_mode: ?[]const u8 = null,
 restore_vcache: ?[]const u8 = null,
@@ -225,6 +228,7 @@ pub fn run(self: *Self) !void {
                 },
                 .proc_exec => |pid| self.handleExecEvent(pid),
                 .proc_exit => |pid| self.handleExitEvent(pid),
+                .foreground => |request| self.setForeground(request),
                 .timeout => {
                     const now = daemon_time.nowNs();
                     const interval_ns = @as(i128, self.config.config.poll_interval_ms) * std.time.ns_per_ms;
@@ -472,7 +476,38 @@ fn releaseReasonText(reason: ReleaseReason) []const u8 {
     };
 }
 
+/// A session may only speak for programs of its own user.
+fn setForeground(self: *Self, request: foreground.Request) void {
+    const pid: ?u32 = if (request.pid > 2 and scanner.findUserForProcess(request.pid) == request.uid) request.pid else null;
+    if (pid == self.foreground_pid) return;
+
+    if (self.foreground_pid) |old| {
+        if (self.dmem) |*dmem| dmem.releasePid(dmemcg.foreground_idx, old);
+    }
+    self.foreground_pid = pid;
+    self.protectForeground();
+    if (self.dmem) |*dmem| dmem.removeEmptied(dmemcg.foreground_idx);
+    self.status_dirty = true;
+}
+
+fn protectForeground(self: *Self) void {
+    const pid = self.foreground_pid orelse return;
+    // Its profile looks after it for as long as it runs, in front or not.
+    if (self.known_pids.get(pid)) |idx| {
+        if (self.table.activation[idx].dmem_protect) return;
+    }
+    // A group each, so that the last one in front does not stay protected along with this one.
+    var name_buf: [16]u8 = undefined;
+    const name = std.fmt.bufPrint(&name_buf, "{d}", .{pid}) catch unreachable;
+    if (self.dmem) |*dmem| dmem.trackPid(dmemcg.foreground_idx, name, pid, .active);
+}
+
 fn handleExitEvent(self: *Self, pid: u32) void {
+    if (self.foreground_pid == pid) {
+        if (self.dmem) |*dmem| dmem.releasePid(dmemcg.foreground_idx, pid);
+        self.foreground_pid = null;
+        self.status_dirty = true;
+    }
     const profile_idx = self.releaseTrackedPid(pid, true, .exit) orelse return;
     log.debug("exit pid={d} profile='{s}'", .{ pid, self.table.names[profile_idx].get() });
 }
@@ -535,6 +570,8 @@ fn reload(self: *Self) !void {
     if (!self.oneshot) {
         self.event_loop.updateWatches(self.config_path, self.profiles_dir);
     }
+
+    self.protectForeground();
 
     log.info("reloaded {d} profiles", .{self.table.count});
 }

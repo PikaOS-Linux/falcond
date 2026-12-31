@@ -33,6 +33,11 @@ pub fn canonicalizeSourcePath(path: []const u8) []const u8 {
     return path;
 }
 
+/// Whether `inner` is `outer` or a group somewhere below it.
+pub fn contains(outer: []const u8, inner: []const u8) bool {
+    return std.mem.startsWith(u8, inner, outer) and (inner.len == outer.len or inner[outer.len] == '/');
+}
+
 pub fn cgroupFsPathFromUnified(allocator: std.mem.Allocator, relative: []const u8) ![]const u8 {
     validateCgroupPath(relative) catch return error.InvalidCgroupPath;
     const clean_relative = if (std.mem.startsWith(u8, relative, "/")) relative[1..] else relative;
@@ -78,4 +83,11 @@ test "sanitize profile names and canonicalize managed child paths" {
 
     const unchanged = canonicalizeSourcePath("/sys/fs/cgroup/a/b/app.scope");
     try std.testing.expectEqualStrings("/sys/fs/cgroup/a/b/app.scope", unchanged);
+}
+
+test "a group contains only what is below it" {
+    const app = "/sys/fs/cgroup/user.slice/app.slice";
+    try std.testing.expect(contains(app, app ++ "/app-steam-1.scope"));
+    try std.testing.expect(contains(app, app));
+    try std.testing.expect(!contains(app ++ "/app-steam-1.scope", app ++ "/app-steam-10.scope"));
 }

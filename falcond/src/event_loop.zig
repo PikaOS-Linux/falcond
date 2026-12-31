@@ -1,6 +1,7 @@
 const std = @import("std");
 const otter_utils = @import("otter_utils");
 const config_mod = @import("config.zig");
+const foreground = @import("foreground.zig");
 
 const log = std.log.scoped(.event_loop);
 const linux = std.os.linux;
@@ -77,7 +78,7 @@ const SubscribeMsg = extern struct {
 
 // ── FdTag + Event ───────────────────────────────────────────────────────────
 
-const FdTag = enum(u32) { signal = 0, inotify = 1, netlink = 2 };
+const FdTag = enum(u32) { signal = 0, inotify = 1, netlink = 2, foreground = 3 };
 
 pub const ForkInfo = struct { parent: u32, child: u32 };
 
@@ -88,6 +89,7 @@ pub const Event = union(enum) {
     proc_fork: ForkInfo,
     proc_exec: u32,
     proc_exit: u32,
+    foreground: foreground.Request,
     timeout: void,
 };
 
@@ -99,6 +101,7 @@ epoll_fd: posix.fd_t,
 signal_fd: posix.fd_t,
 watcher: otter_utils.inotify.Watcher,
 netlink_fd: ?posix.fd_t,
+foreground_fd: ?posix.fd_t = null,
 tracked_pids: ?*std.AutoHashMap(u32, u8) = null,
 
 // ── Init / Deinit ───────────────────────────────────────────────────────────
@@ -141,12 +144,15 @@ pub fn init(
     epollAdd(epoll_fd, watcher.getFd(), .inotify);
 
     const netlink_fd = initNetlink(epoll_fd);
+    const foreground_fd = foreground.listen(foreground.socket_path);
+    if (foreground_fd) |fd| epollAdd(epoll_fd, fd, .foreground);
 
     return .{
         .epoll_fd = epoll_fd,
         .signal_fd = signal_fd,
         .watcher = watcher,
         .netlink_fd = netlink_fd,
+        .foreground_fd = foreground_fd,
     };
 }
 
@@ -155,6 +161,7 @@ pub fn deinit(self: *Self) void {
         _ = sendNetlinkControl(fd, PROC_CN_MCAST_IGNORE);
         _ = posix.system.close(fd);
     }
+    if (self.foreground_fd) |fd| _ = posix.system.close(fd);
     self.watcher.deinit();
     _ = posix.system.close(self.signal_fd);
     _ = posix.system.close(self.epoll_fd);
@@ -186,6 +193,7 @@ pub fn wait(self: *Self, timeout_ms: u32) EventList {
             @intFromEnum(FdTag.signal) => .signal,
             @intFromEnum(FdTag.inotify) => .inotify,
             @intFromEnum(FdTag.netlink) => .netlink,
+            @intFromEnum(FdTag.foreground) => .foreground,
             else => {
                 log.warn("epoll: unknown fd tag {d}", .{ev.data.u32});
                 continue;
@@ -195,6 +203,7 @@ pub fn wait(self: *Self, timeout_ms: u32) EventList {
             .signal => self.drainSignals(&events),
             .inotify => self.drainInotify(&events),
             .netlink => self.drainNetlink(&events),
+            .foreground => self.drainForeground(&events),
         }
     }
 
@@ -253,6 +262,15 @@ fn drainInotify(self: *Self, events: *EventList) void {
             log.warn("event list full, dropping config_changed", .{});
         };
     }
+}
+
+/// Only the newest request counts.
+fn drainForeground(self: *Self, events: *EventList) void {
+    var newest: ?foreground.Request = null;
+    while (foreground.next(self.foreground_fd.?)) |request| newest = request;
+    events.append(.{ .foreground = newest orelse return }) catch {
+        log.warn("event list full, dropping the program in front", .{});
+    };
 }
 
 fn drainNetlink(self: *Self, events: *EventList) void {

@@ -1,3 +1,12 @@
+falcond (2.0.15-101pika1) pika; urgency=medium
+
+  * fix: video memory protection often did nothing, because groups above the
+    game stayed unprotected or groups beside it were protected as well
+  * feat: compositors can name the fullscreen program in front, whose video
+    memory is then protected without a profile
+
+ -- ferreo <ferreo@pika-os.com>  Thu, 31 Dec 2026 20:00:00 +0000
+
 falcond (2.0.14-101pika1) pika; urgency=medium
 
   * fix: profile not deactivating on game exit due to inhibitor deadlock

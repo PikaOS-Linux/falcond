@@ -6,7 +6,9 @@
 const std = @import("std");
 const otter_utils = @import("otter_utils");
 const log = std.log.scoped(.vcache);
-inline fn io_global() std.Io { return otter_utils.io.get(); }
+inline fn io_global() std.Io {
+    return otter_utils.io.get();
+}
 
 const sysfs_path = "/sys/bus/platform/drivers/amd_x3d_vcache/AMDI0101:00/amd_x3d_mode";
 

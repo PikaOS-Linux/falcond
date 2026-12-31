@@ -11,6 +11,7 @@ pub fn build(b: *std.Build) void {
     const system_conf_path = b.option([]const u8, "system-conf-path", "Path to system.conf (default: /usr/share/falcond/system.conf)") orelse "/usr/share/falcond/system.conf";
     const status_file = b.option([]const u8, "status-file", "Path to status file (default: /var/lib/falcond/status)") orelse "/var/lib/falcond/status";
     const tmp_status_file = b.option([]const u8, "tmp-status-file", "Path to tmp status file (default: /tmp/falcond_status)") orelse "/tmp/falcond_status";
+    const foreground_socket = b.option([]const u8, "foreground-socket", "Socket for the compositor's fullscreen program (default: /run/falcond/foreground)") orelse "/run/falcond/foreground";
 
     const build_options = b.addOptions();
     build_options.addOption([]const u8, "config_path", config_path);
@@ -19,6 +20,7 @@ pub fn build(b: *std.Build) void {
     build_options.addOption([]const u8, "system_conf_path", system_conf_path);
     build_options.addOption([]const u8, "status_file", status_file);
     build_options.addOption([]const u8, "tmp_status_file", tmp_status_file);
+    build_options.addOption([]const u8, "foreground_socket", foreground_socket);
 
     // Dependencies
     const otter_conf = b.dependency("otter_conf", .{
