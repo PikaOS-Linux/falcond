@@ -99,9 +99,11 @@ disable_split_lock = true
 
 `dmem_protect` requires cgroup v2, a kernel with `CONFIG_CGROUP_DMEM`, a compatible GPU driver, and a hierarchy where the dmem controller can be enabled for the game cgroup. Current systems may require `dmemcg-booster` or equivalent hierarchy preparation. The feature is optional and profiles still activate when dmem is unavailable.
 
-### Fullscreen programs without a profile
+### Games without a profile
 
-A compositor can tell falcond which fullscreen program is in front, and falcond then protects its GPU/device memory for as long as it stays there. Zoolander does this. To do the same from another compositor, send a datagram to the Unix socket `/run/falcond/foreground` whenever that changes: the program's pid as a native 32-bit integer, or 0 when nothing fullscreen is in front. falcond only accepts programs of the user who sends it.
+Every game Steam starts gets this protection by itself, from its launch until it ends.
+
+For other programs, a compositor can tell falcond which game or fullscreen program is in front, and falcond then protects its GPU/device memory for as long as it stays there. What a program takes before its window opens is not covered, so a profile is better for games that load a lot up front. Zoolander does this. To do the same from another compositor, send a datagram to the Unix socket `/run/falcond/foreground` whenever that changes: the program's pid as a native 32-bit integer, or 0 when there is none. falcond only accepts programs of the user who sends it.
 
 ## Service Management
 

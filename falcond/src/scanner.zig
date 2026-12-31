@@ -237,6 +237,43 @@ fn getCmdlineSubstringMatch(pid: u32, needle: []const u8) bool {
 }
 
 // ---------------------------------------------------------------------------
+// steamAppId — the game a Steam launcher process stands for
+// ---------------------------------------------------------------------------
+
+/// Steam starts every game below a process of its own, which stays until the last one of the game
+/// ends: `reaper SteamLaunch AppId=480 -- ...`.
+pub fn steamAppId(pid: u32) ?u32 {
+    var path_buf: [32]u8 = undefined;
+    const path = std.fmt.bufPrint(path_buf[0 .. path_buf.len - 1], "{d}/cmdline", .{pid}) catch return null;
+    const fd = posix.openat(proc_dir_fd, path, .{}, 0) catch return null;
+    defer _ = posix.system.close(fd);
+
+    var buf: [4096]u8 = undefined;
+    const bytes = posix.read(fd, &buf) catch return null;
+    return parseSteamLaunch(buf[0..bytes]);
+}
+
+fn parseSteamLaunch(cmdline: []const u8) ?u32 {
+    var args = std.mem.splitScalar(u8, cmdline, 0);
+    if (!std.mem.eql(u8, basenameFromPath(args.first()), steam_launcher)) return null;
+    if (!std.mem.eql(u8, args.next() orelse return null, "SteamLaunch")) return null;
+    const prefix = "AppId=";
+    const app = args.next() orelse return null;
+    if (!std.mem.startsWith(u8, app, prefix)) return null;
+    return std.fmt.parseInt(u32, app[prefix.len..], 10) catch null;
+}
+
+pub const steam_launcher = "reaper";
+
+test "only Steam's launcher names a game" {
+    try std.testing.expectEqual(@as(?u32, 1091500), parseSteamLaunch("/home/a/.local/share/Steam/ubuntu12_32/reaper\x00SteamLaunch\x00AppId=1091500\x00--\x00/games/x\x00"));
+    try std.testing.expectEqual(@as(?u32, null), parseSteamLaunch("/usr/bin/reaper\x00--daemon\x00"));
+    try std.testing.expectEqual(@as(?u32, null), parseSteamLaunch("bash\x00SteamLaunch\x00AppId=1\x00"));
+    try std.testing.expectEqual(@as(?u32, null), parseSteamLaunch("reaper\x00SteamLaunch\x00AppId=x\x00"));
+    try std.testing.expectEqual(@as(?u32, null), parseSteamLaunch(""));
+}
+
+// ---------------------------------------------------------------------------
 // findUserForProcess — read UID from /proc/PID/status
 // ---------------------------------------------------------------------------
 

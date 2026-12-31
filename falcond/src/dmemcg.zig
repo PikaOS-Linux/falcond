@@ -26,6 +26,8 @@ pub const cgroupFsPathFromUnified = path_mod.cgroupFsPathFromUnified;
 
 /// Stands in for a profile where a compositor names the program in front.
 pub const foreground_idx: u8 = std.math.maxInt(u8);
+/// Stands in for a profile for what Steam starts.
+pub const steam_idx: u8 = foreground_idx - 1;
 
 pub const Availability = enum {
     available,
@@ -175,6 +177,38 @@ pub const Manager = struct {
                 self.writeLow(record, .inactive);
             }
         }
+    }
+
+    /// Brings the programs `pid` started before it was tracked into its group; later ones are born there.
+    pub fn adoptDescendants(self: *Manager, pid: u32) void {
+        const record = self.pid_records.get(pid) orelse return;
+        self.adoptChildren(pid, record.child_path);
+    }
+
+    fn adoptChildren(self: *Manager, pid: u32, group: []const u8) void {
+        const path = std.fmt.allocPrint(self.allocator, "/proc/{d}/task/{d}/children", .{ pid, pid }) catch return;
+        defer self.allocator.free(path);
+        const list = readFileAlloc(self.allocator, path) catch return;
+        defer self.allocator.free(list);
+        var it = std.mem.tokenizeAny(u8, list, " \n");
+        while (it.next()) |text| {
+            const child = std.fmt.parseUnsigned(u32, text, 10) catch continue;
+            // One of a profile has its own group.
+            if (!self.pid_records.contains(child)) movePidToChild(self.allocator, child, group) catch {};
+            // Asked only after the move, so that no program can slip through in between.
+            self.adoptChildren(child, group);
+        }
+    }
+
+    /// Whether `pid` is in a protected group, put there itself or born in it.
+    pub fn protectsPid(self: *const Manager, pid: u32) bool {
+        const path = readPidCgroupPath(self.allocator, pid) catch return false;
+        defer self.allocator.free(path);
+        var it = self.profile_cgroups.valueIterator();
+        while (it.next()) |record| {
+            if (record.protected and path_mod.contains(record.child_path, path)) return true;
+        }
+        return false;
     }
 
     /// The program protected for being in front rather than by its profile.

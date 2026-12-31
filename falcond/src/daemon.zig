@@ -274,6 +274,7 @@ fn handleExecEvent(self: *Self, pid: u32) void {
 
     const comm_buf = scanner.getProcessComm(pid) orelse return;
     const comm = std.mem.sliceTo(&comm_buf, 0);
+    if (std.mem.eql(u8, comm, scanner.steam_launcher)) return self.protectSteamGame(pid);
     if (!self.shouldInspectProcess(pid, comm)) return;
 
     var arena = std.heap.ArenaAllocator.init(self.allocator);
@@ -476,6 +477,18 @@ fn releaseReasonText(reason: ReleaseReason) []const u8 {
     };
 }
 
+/// A game takes most of its memory before its window opens, so it needs protection from its first moment.
+fn protectSteamGame(self: *Self, launcher: u32) void {
+    const app = scanner.steamAppId(launcher) orelse return;
+    var name_buf: [24]u8 = undefined;
+    const name = std.fmt.bufPrint(&name_buf, "steam-{d}", .{app}) catch unreachable;
+    if (self.dmem) |*dmem| {
+        dmem.trackPid(dmemcg.steam_idx, name, launcher, .active);
+        dmem.adoptDescendants(launcher);
+    }
+    self.status_dirty = true;
+}
+
 /// A session may only speak for programs of its own user.
 fn setForeground(self: *Self, request: foreground.Request) void {
     const pid: ?u32 = if (request.pid > 2 and scanner.findUserForProcess(request.pid) == request.uid) request.pid else null;
@@ -496,10 +509,13 @@ fn protectForeground(self: *Self) void {
     if (self.known_pids.get(pid)) |idx| {
         if (self.table.activation[idx].dmem_protect) return;
     }
+    const dmem = if (self.dmem) |*manager| manager else return;
+    // A group of its own would end its protection when it leaves the front.
+    if (dmem.protectsPid(pid)) return;
     // A group each, so that the last one in front does not stay protected along with this one.
     var name_buf: [16]u8 = undefined;
     const name = std.fmt.bufPrint(&name_buf, "{d}", .{pid}) catch unreachable;
-    if (self.dmem) |*dmem| dmem.trackPid(dmemcg.foreground_idx, name, pid, .active);
+    dmem.trackPid(dmemcg.foreground_idx, name, pid, .active);
 }
 
 fn handleExitEvent(self: *Self, pid: u32) void {
@@ -507,6 +523,15 @@ fn handleExitEvent(self: *Self, pid: u32) void {
         if (self.dmem) |*dmem| dmem.releasePid(dmemcg.foreground_idx, pid);
         self.foreground_pid = null;
         self.status_dirty = true;
+    }
+    if (self.dmem) |*dmem| {
+        if (dmem.pid_records.get(pid)) |record| {
+            if (record.profile_idx == dmemcg.steam_idx) {
+                dmem.releasePid(dmemcg.steam_idx, pid);
+                dmem.removeEmptied(dmemcg.steam_idx);
+                self.status_dirty = true;
+            }
+        }
     }
     const profile_idx = self.releaseTrackedPid(pid, true, .exit) orelse return;
     log.debug("exit pid={d} profile='{s}'", .{ pid, self.table.names[profile_idx].get() });
@@ -571,8 +596,6 @@ fn reload(self: *Self) !void {
         self.event_loop.updateWatches(self.config_path, self.profiles_dir);
     }
 
-    self.protectForeground();
-
     log.info("reloaded {d} profiles", .{self.table.count});
 }
 
@@ -607,6 +630,11 @@ fn handleProcesses(self: *Self) void {
             continue;
         }
 
+        if (std.mem.eql(u8, name, scanner.steam_launcher)) {
+            if (self.dmem) |*dmem| if (!dmem.protectsPid(pid)) self.protectSteamGame(pid);
+            continue;
+        }
+
         const comm_buf = scanner.getProcessComm(pid) orelse continue;
         const comm = std.mem.sliceTo(&comm_buf, 0);
         if (!self.shouldInspectProcess(pid, comm)) continue;
@@ -637,6 +665,7 @@ fn handleProcesses(self: *Self) void {
         }
     }
     self.reload_preferred_profile.len = 0;
+    self.protectForeground();
 
     if (!self.oneshot) {
         var to_remove: std.ArrayListUnmanaged(u32) = .empty;
